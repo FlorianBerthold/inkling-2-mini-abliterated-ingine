@@ -36,4 +36,10 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
 void dequant_experts(const void* codes, const void* scales, const float* factor, const std::int32_t* experts, int n,
                      int rows, int cols, Format fmt, __nv_bfloat16* out, cudaStream_t stream);
 
+// transcode_mxfp8_to_nvfp4: convert an MXFP8 routed-expert weight ([experts, rows, cols] e4m3 +
+// [experts, rows, cols/32] E8M0) to 21-code E4M3-optimal NVFP4 ([experts, rows, cols/2] u8 +
+// [experts, rows, cols/16] e4m3 + [experts] fp32 factor). Saves ~45% VRAM on coda L20..23 at KL~0.002.
+void transcode_mxfp8_to_nvfp4(const void* src_codes, const void* src_scales, int experts, int rows, int cols,
+                              void* dst_codes, void* dst_scales, float* dst_factor, cudaStream_t stream);
+
 }  // namespace ingine::kernels::moe

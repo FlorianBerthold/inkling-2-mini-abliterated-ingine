@@ -11,6 +11,7 @@
 #include "core/device.h"
 #include "core/safetensors.h"
 #include "kernels/dense/dense.h"
+#include "kernels/moe/moe.h"
 
 #include <nlohmann/json.hpp>
 
@@ -166,7 +167,7 @@ Dense row_view(const Dense& d, int begin, int end) {
   return v;
 }
 
-Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
+Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, bool coda_nvfp4 = false) {
   const SafetensorsModel& m = ld.model();
   const std::string p = "model.llm.layers." + std::to_string(l) + ".";
   Layer layer;
@@ -292,37 +293,67 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
     layer.mlp_gate_gain = at(layer.mlp1_gate_gain, 0, DType::FP32, H, GATE_RANK);
   }
 
-  // routed experts in checkpoint encoding
+  // routed experts in checkpoint encoding (optional on-load MXFP8 -> 21-code E4M3-optimal NVFP4)
   const std::string e = p + "mlp.experts.";
   Experts& ex = layer.experts;
-  ex.fmt = fmt;
-  ex.w13 = ld.raw(e + "w13_weight");
-  ex.w13_scale = ld.raw(e + "w13_weight_scale");
-  ex.w2 = ld.raw(e + "w2_weight");
-  ex.w2_scale = ld.raw(e + "w2_weight_scale");
   const bool nv = fmt == ExpertFormat::NVFP4;
+  const bool transcode_nv = !nv && coda_nvfp4;
   const std::string want_codes = nv ? "U8" : "F8_E4M3", want_scales = nv ? "F8_E4M3" : "U8";
   if (m.at(e + "w13_weight")->dtype != want_codes || m.at(e + "w13_weight_scale")->dtype != want_scales ||
       m.at(e + "w2_weight")->dtype != want_codes || m.at(e + "w2_weight_scale")->dtype != want_scales)
     throw std::runtime_error("weights: layer " + std::to_string(l) + " experts do not match their format");
-  if (nv) {
-    for (const char* w : {"w13", "w2"}) {
-      const std::vector<float> amax = host_f32(m, e + w + "_weight_amax");
-      const std::vector<float> den = host_f32(m, e + w + "_weight_outer_scale_denominator");
-      std::vector<float> f(EXPERTS);
-      for (int i = 0; i < EXPERTS; ++i) f[i] = amax[i] / den[den.size() == 1 ? 0 : i];  // FP32 division
-      (std::string(w) == "w13" ? ex.w13_factor : ex.w2_factor) = ld.upload_f32(f, {EXPERTS});
+  DeviceBuffer w13_tmp, w13s_tmp, w2_tmp, w2s_tmp;
+  if (transcode_nv) {
+    ex.fmt = ExpertFormat::NVFP4;
+    w13_tmp = DeviceBuffer(m.at(e + "w13_weight")->bytes);
+    w13s_tmp = DeviceBuffer(m.at(e + "w13_weight_scale")->bytes);
+    w2_tmp = DeviceBuffer(m.at(e + "w2_weight")->bytes);
+    w2s_tmp = DeviceBuffer(m.at(e + "w2_weight_scale")->bytes);
+    ld.queue(e + "w13_weight", w13_tmp.p);
+    ld.queue(e + "w13_weight_scale", w13s_tmp.p);
+    ld.queue(e + "w2_weight", w2_tmp.p);
+    ld.queue(e + "w2_weight_scale", w2s_tmp.p);
+  } else {
+    ex.fmt = fmt;
+    ex.w13 = ld.raw(e + "w13_weight");
+    ex.w13_scale = ld.raw(e + "w13_weight_scale");
+    ex.w2 = ld.raw(e + "w2_weight");
+    ex.w2_scale = ld.raw(e + "w2_weight_scale");
+    if (nv) {
+      for (const char* w : {"w13", "w2"}) {
+        const std::vector<float> amax = host_f32(m, e + w + "_weight_amax");
+        const std::vector<float> den = host_f32(m, e + w + "_weight_outer_scale_denominator");
+        std::vector<float> f(EXPERTS);
+        for (int i = 0; i < EXPERTS; ++i) f[i] = amax[i] / den[den.size() == 1 ? 0 : i];  // FP32 division
+        (std::string(w) == "w13" ? ex.w13_factor : ex.w2_factor) = ld.upload_f32(f, {EXPERTS});
+      }
     }
   }
 
   ld.flush();
+  if (transcode_nv) {
+    const auto alloc_nv = [&](const void* sc, const void* ss, int rows, int cols,
+                              Tensor& out_c, Tensor& out_s, Tensor& out_f) {
+      void* dc = ld.alloc(std::size_t(EXPERTS) * rows * (cols / 2));
+      void* ds = ld.alloc(std::size_t(EXPERTS) * rows * (cols / 16));
+      float* df = static_cast<float*>(ld.alloc(std::size_t(EXPERTS) * 4));
+      kernels::moe::transcode_mxfp8_to_nvfp4(sc, ss, EXPERTS, rows, cols, dc, ds, df, ld.stream());
+      out_c = rm(dc, DType::U8, {EXPERTS, rows, cols / 2});
+      out_s = rm(ds, DType::FP8_E4M3FN, {EXPERTS, rows, cols / 16});
+      out_f = rm(df, DType::FP32, {EXPERTS});
+    };
+    alloc_nv(w13_tmp.p, w13s_tmp.p, 2 * INTER, H, ex.w13, ex.w13_scale, ex.w13_factor);
+    alloc_nv(w2_tmp.p, w2s_tmp.p, H, INTER, ex.w2, ex.w2_scale, ex.w2_factor);
+  }
   if (dense_fp8) {
     layer.wproj = to_fp8(ld, wproj_bf16, R, H);
     layer.wo = to_fp8(ld, wo_bf16, H, HEADS * HEAD_DIM);
-    CUDA_CHECK(cudaStreamSynchronize(ld.stream()));  // before the BF16 temporaries are freed
   } else {
     layer.wproj = Dense{wproj_bf16, {}};
     layer.wo = Dense{wo_bf16, {}};
+  }
+  if (dense_fp8 || transcode_nv) {
+    CUDA_CHECK(cudaStreamSynchronize(ld.stream()));  // before temporaries are freed
   }
   Dense* views[NUM_SEGS] = {&layer.wq, &layer.wgate, &layer.wr, &layer.wsink,
                             &layer.wk, &layer.wv,    &layer.wk_dyn, &layer.wv_dyn};
@@ -332,16 +363,20 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8) {
 
 }  // namespace
 
-Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream) {
+Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t stream, bool coda_nvfp4) {
   const SafetensorsModel m(model_dir);
   DeviceUploader up;
   Weights w;
   w.dense_fp8 = dense_fp8;
+  w.coda_nvfp4 = coda_nvfp4;
   w.expert_formats = expert_formats(model_dir);
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
-  for (int l = 0; l < LAYERS; ++l) w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8));
+  for (int l = 0; l < LAYERS; ++l) {
+    w.layers.push_back(load_layer_into(ld, l, w.expert_formats[l], dense_fp8, coda_nvfp4));
+    w.expert_formats[l] = w.layers.back().experts.fmt;
+  }
 
   // message_queries [12, 4, H] = cat([queries[:, :1], kv_queries, queries[:, 1:]], dim=1) with queries and
   // kv_queries [24, H] unflattened to [12, 2, H]
